@@ -1,0 +1,122 @@
+{{- if and .Values.worker.enabled (dig "enabled" false (.Values.worker.keda | default dict)) }}
+{{- /*
+KEDA ScaledObject for the worker fleet: scales the worker Deployment on
+outstanding work (queued + claimed tasks) against the fleet's capacity. Opt-in
+(`worker.keda.enabled`); requires the KEDA operator and its CRDs in the cluster
+BEFORE this renders, or the whole sync fails on an unknown kind. KEDA creates
+and owns an HPA named keda-hpa-<this object's name>.
+
+The query and every choice around it follow the recipe in oxygen-internal
+`internal-docs/worker-fleet.md` ("Deployment recipe (k8s)"); the metric names
+are the worker's own (`crates/server/src/worker_metrics.rs`). Read that before
+changing an aggregation here: each one is wrong in a way that still applies,
+resolves and looks plausible.
+
+Fail the render rather than ship an object that cannot scale correctly.
+*/ -}}
+{{- $k := .Values.worker.keda -}}
+{{- $p := $k.prometheus -}}
+{{- if dig "enabled" false (.Values.worker.hpa | default dict) }}
+{{- fail "worker.keda.enabled and worker.hpa.enabled are both true: KEDA creates its own HPA for the worker Deployment, and two HPAs on one Deployment fight over its replica count. Enable one of them." }}
+{{- end }}
+{{- if not $p.serverAddress }}
+{{- fail "worker.keda.enabled is true but worker.keda.prometheus.serverAddress is empty: the trigger needs a Prometheus-compatible query endpoint (VictoriaMetrics' vmsingle/vmselect serve the same API), e.g. http://vmsingle-<name>.<ns>.svc.cluster.local:8428." }}
+{{- end }}
+{{- $min := $k.minReplicaCount -}}
+{{- if kindIs "invalid" $min }}{{ $min = .Values.worker.replicaCount }}{{ end -}}
+{{- $min = int $min -}}
+{{- if lt $min 1 }}
+{{- fail (printf "worker.keda: the floor is %d (minReplicaCount, or worker.replicaCount when that is null) and must be at least 1. The trigger reads the workers' own /metrics, so a fleet at 0 has no series left to scale up on and stays at 0." $min) }}
+{{- end }}
+{{- if kindIs "invalid" $k.maxReplicaCount }}
+{{- fail "worker.keda.enabled is true but worker.keda.maxReplicaCount is not set. It has no default on purpose: every worker opens its own Postgres pool, so the ceiling has to be counted against the server's max_connections together with the serve fleet's maximum and one rollout surge pod per Deployment. See the comment on worker.keda in values.yaml." }}
+{{- end }}
+{{- $max := int $k.maxReplicaCount -}}
+{{- if lt $max $min }}
+{{- fail (printf "worker.keda.maxReplicaCount (%d) is below the floor (%d: minReplicaCount, or worker.replicaCount when that is null)." $max $min) }}
+{{- end }}
+{{- /*
+One selector on EVERY operand. The job picks the worker scrape; the namespace
+pin keeps two releases scraped by one job (dev + staging) apart. An unpinned
+capacity sum would add the other fleet's capacity to the denominator and
+under-scale this one in proportion, with no error.
+*/ -}}
+{{- $sel := printf "job=%q, namespace=%q" $p.job .Release.Namespace -}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "oxy-app.fullname" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oxy-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "oxy-app.fullname" . }}-worker
+  minReplicaCount: {{ $min }}
+  maxReplicaCount: {{ $max }}
+  pollingInterval: {{ $k.pollingInterval }}
+  # When the trigger cannot be read (see `ignoreNullValues` below), keep the
+  # current count. It is never below the floor, so `replicas` only matters to
+  # the schema. Shrinking here would meet the backlog of a database outage
+  # with a fleet at its minimum.
+  fallback:
+    failureThreshold: {{ $k.fallback.failureThreshold }}
+    replicas: {{ $min }}
+    behavior: currentReplicasIfHigher
+  {{- with $k.behavior }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
+  triggers:
+    - type: prometheus
+      name: outstanding-work
+      # Value, NOT AverageValue. The query is already divided by the fleet's
+      # capacity, so the HPA computes ceil(replicas x ratio / threshold) =
+      # ceil(outstanding work / (per-worker cap x threshold)). AverageValue
+      # divides by the replica count a second time: the more workers there
+      # are, the fewer it asks for, and the fleet oscillates.
+      metricType: Value
+      metadata:
+        serverAddress: {{ $p.serverAddress | quote }}
+        # Numerator: queued + claimed tasks, all kinds. Both gauges are read
+        # from Postgres and are the same on every worker, so `max` across
+        # workers per name and kind, then `sum`. Summing across workers would
+        # multiply the backlog by the replica count.
+        #
+        # `or (0 * capacity and db_ok)`: an empty queue has NO series (the
+        # gauges are emitted only for rows that exist), which would leave the
+        # query empty and the fleet unable to scale in. This turns "no rows"
+        # into 0, but only when every scraped worker read the database
+        # (min(oxy_metrics_scrape_db_ok) == 1). When a read failed the gauges
+        # are absent for a different reason, the query stays empty, and the
+        # fleet holds.
+        #
+        # Denominator: each worker's in-flight cap, summed across workers. The
+        # cap is ONE pool reported under three task_kind labels, so exactly
+        # one label is selected; summing the labels counts it three times.
+        query: |-
+          (
+            sum(
+              max by (__name__, task_kind) (
+                {__name__=~"oxy_queue_depth_(queued|claimed)", {{ $sel }}}
+              )
+            )
+            or
+            (
+              0 * sum(oxy_worker_capacity{ {{- $sel }}, task_kind="agent"})
+              and on() (min(oxy_metrics_scrape_db_ok{ {{- $sel }}}) == 1)
+            )
+          )
+          /
+          sum(oxy_worker_capacity{ {{- $sel }}, task_kind="agent"})
+        threshold: {{ $k.threshold | quote }}
+        # An empty result is an error here, not a zero. The query supplies its
+        # own zero for an empty queue; what is left of "empty" is a worker
+        # that could not read the database, or no worker scraped at all.
+        ignoreNullValues: "false"
+{{- end }}

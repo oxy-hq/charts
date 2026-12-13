@@ -58,7 +58,10 @@ The chart renders:
 - `Service/{release}-oxy-app-worker` (ClusterIP on the health port, for
   probes / in-cluster scrape only)
 - `PodDisruptionBudget/{release}-oxy-app-worker-pdb` (minAvailable: 1)
-- HPA when `worker.hpa.enabled: true` (see below)
+- `ScaledObject/{release}-oxy-app-worker` when `worker.keda.enabled: true`
+  (see "Autoscaling with KEDA" below)
+- HPA when `worker.hpa.enabled: true` (see "HPA wiring" below; not together
+  with `worker.keda`)
 
 The `ide` StatefulSet is unaffected — it keeps its in-process workers and (when
 `appServer.inprocGlobalWorker: true`) drives the global / compile queue.
@@ -77,9 +80,10 @@ StatefulSet drains the queue in-process and no worker resources are rendered.
 | `worker.skipMigrations` | `true` | Passes `--skip-migrations` so worker replicas don't race the HTTP fleet's migrator. The HTTP StatefulSet is the canonical migrator on rollout. |
 | `worker.env.OXY_WORKER_MAX_INFLIGHT` | `"32"` | Concurrent task cap per worker process. |
 | `worker.env.OXY_WORKER_RECOVERY_INTERVAL_SECS` | `"30"` | Recovery loop (reaper pre-pass) cadence. |
-| `worker.terminationGracePeriodSeconds` | `40` | Graceful drain budget (30 s recovery + 5 s health-server + buffer). Bump if you raise `OXY_WORKER_RECOVERY_INTERVAL_SECS`. |
+| `worker.terminationGracePeriodSeconds` | `40` | Time between SIGTERM and SIGKILL. The worker's shutdown is at most 15 s at the default recovery interval (5 s health server + 10 s releasing claims), and 45 s when `OXY_WORKER_RECOVERY_INTERVAL_SECS` is below 30 (a 30 s wait for the recovery loop is added). The process then flushes telemetry (up to 5 s of metrics, 8 s per OTLP exporter, 2 s of captured stderr). Before lowering the interval below 30, set `60` (one OTLP exporter configured) or `70` (two). |
 | `worker.pdb.enabled` | `true` | PDB so node rollouts don't drain the fleet to zero. |
-| `worker.hpa.enabled` | `false` | Off until you wire the queue-depth metric — see below. |
+| `worker.keda.enabled` | `false` | KEDA `ScaledObject` on outstanding work against capacity. Needs `worker.keda.maxReplicaCount` and `worker.keda.prometheus.serverAddress`. See "Autoscaling with KEDA". |
+| `worker.hpa.enabled` | `false` | Native HPA on an external queue-depth metric. Off until you wire that metric (see "HPA wiring"). Prefer `worker.keda`. |
 | `worker.inheritExternalSecrets` | `true` | Mount the same `externalSecrets.envSecretNames` / `fileSecrets` the HTTP fleet sees. |
 
 ## `--skip-migrations` rationale
@@ -96,7 +100,79 @@ run migrations, they'd race for the same `INFORMATION_SCHEMA` /
 2. Worker pods skip migrations (`worker.skipMigrations: true`, the
    default) and assume the schema is already up to date.
 
+## Autoscaling with KEDA (`worker.keda`)
+
+Off by default, and off renders nothing. On, the chart renders a `keda.sh/v1alpha1`
+`ScaledObject` named like the worker Deployment, with one `prometheus` trigger.
+The trigger reads the worker's own gauges (`oxy_queue_depth_queued`,
+`oxy_queue_depth_claimed`, `oxy_worker_capacity`, `oxy_metrics_scrape_db_ok`),
+which each worker serves at `/metrics` on its `health` port. No exporter and no
+metrics adapter are involved. The recipe, and the reason for every aggregation
+in the query, is in `internal-docs/worker-fleet.md` ("Deployment recipe (k8s)").
+
+What it scales on:
+
+```text
+(queued tasks + claimed tasks) / (sum of every worker's OXY_WORKER_MAX_INFLIGHT)
+```
+
+as a `Value` metric against `worker.keda.threshold` (default `1`). The HPA that
+KEDA creates therefore asks for
+`ceil(outstanding work / (OXY_WORKER_MAX_INFLIGHT x threshold))` replicas,
+between `minReplicaCount` and `maxReplicaCount`.
+
+Before turning it on:
+
+1. **KEDA is installed.** The operator and its CRDs must be in the cluster
+   first, or the release fails on an unknown kind.
+2. **The workers are scraped.** A scrape of the worker pods' `health` port must
+   exist, and its series must carry the `job` label in
+   `worker.keda.prometheus.job` (default `vm/oxy-worker`, a VMPodScrape named
+   `oxy-worker` in namespace `vm`) and the release namespace in a `namespace`
+   label. Every part of the query is pinned to both, so two releases scraped
+   by one job stay apart.
+3. **`worker.keda.prometheus.serverAddress` is set.** Any Prometheus-compatible
+   query API works (VictoriaMetrics' vmsingle and vmselect serve the same one).
+   The render fails without it.
+4. **`worker.keda.maxReplicaCount` is set.** It has no default, and the render
+   fails without it. The bound is Postgres: every Oxy process opens its own
+   pool of `OXY_DATABASE_MAX_CONNECTIONS`. Add the serve fleet at its own
+   maximum, the worker fleet at this maximum, and one surge pod for each
+   Deployment during a rollout, and keep the total under the server's
+   `max_connections`.
+5. **A GitOps controller ignores the worker Deployment's `/spec/replicas`.**
+   The Deployment still renders `replicas: worker.replicaCount`, so without
+   that (ArgoCD: `ignoreDifferences` plus the `RespectIgnoreDifferences=true`
+   sync option) every sync puts the count back.
+
+`minReplicaCount` defaults to `worker.replicaCount`, so turning autoscaling on
+never takes the fleet below its fixed size. It must be at least 1: the metrics
+come from the workers, so a fleet at 0 has nothing left to scale up on.
+
+How it behaves when the signal is missing:
+
+- **Empty queue.** The queue gauges have no series for a kind with no rows. The
+  query turns that into `0` when every scraped worker read the database
+  (`min(oxy_metrics_scrape_db_ok) == 1`), and the fleet scales in.
+- **A worker could not read the database, or no worker is scraped.** The query
+  returns nothing, the trigger reports an error (`ignoreNullValues: "false"`),
+  and the fleet keeps its current size. After
+  `worker.keda.fallback.failureThreshold` failed reads KEDA applies its
+  fallback, which is also the current size (`currentReplicasIfHigher`).
+
+Scaling in cancels work: a worker that is removed hands its claimed tasks back
+to the queue and another worker starts them again. The default
+`worker.keda.behavior` waits 15 minutes and then removes at most a quarter of
+the fleet every 5 minutes. Keep that window at or above your p95 task duration.
+
+Do not enable `worker.keda` and `worker.hpa` together. The render fails, because
+two autoscalers on one Deployment fight over its replica count.
+
 ## HPA wiring
+
+The native HPA predates `worker.keda` and scales on queued tasks only, which is
+not enough of a signal: when the fleet keeps up, every task is claimed and the
+queued count reads zero in the middle of the work. Prefer `worker.keda`.
 
 The HPA is **off by default** because it depends on a custom external
 metric. The canonical query, taken from
@@ -140,6 +216,6 @@ These follow the limitations called out in
   still requires at least one HTTP pod with in-process workers.
 - **HPA observability adapter**: the chart describes the metric, but
   does not deploy the exporter or adapter. Wire those yourself.
-- **Worker ServiceMonitor**: the chart does not render a Prometheus
-  Operator `ServiceMonitor`. Add one against the worker Service's
-  `health` port if you scrape `/healthz` / `/readyz` directly.
+- **Worker scrape**: the chart does not render a Prometheus Operator
+  `ServiceMonitor` or a VictoriaMetrics `VMPodScrape`. Add one against the
+  worker pods' `health` port; `worker.keda` depends on it.

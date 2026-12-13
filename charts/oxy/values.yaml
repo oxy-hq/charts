@@ -623,9 +623,60 @@ serveFleet:
             labelSelector:
               matchLabels:
                 app.kubernetes.io/component: serve
+  # Pod topology spread constraints for the serve pods, rendered verbatim as
+  # the pod's `topologySpreadConstraints`. Empty by default, which renders
+  # nothing. This is how to spread the fleet across zones and still scale past
+  # one replica per zone: a required zone anti-affinity term admits one pod per
+  # zone and leaves the rest Pending, while `maxSkew: 1` allows 2 per zone at 6
+  # replicas in 3 zones.
+  #
+  # `whenUnsatisfiable` is the choice that matters:
+  #   ScheduleAnyway  a preference. The scheduler (and a node autoscaler) may
+  #                   put every replica in one zone when that is cheaper.
+  #   DoNotSchedule   a requirement. A pod that cannot be placed within
+  #                   maxSkew stays Pending. With `strategy.rollingUpdate.
+  #                   maxUnavailable: 0` the running pods keep serving, so a
+  #                   zone with no capacity stops a rollout or a scale-out; it
+  #                   does not take the fleet down. It also means that while a
+  #                   zone is unavailable but still counted as a domain, pods
+  #                   that would raise the skew in the remaining zones stay
+  #                   Pending. Change it back to ScheduleAnyway to release them.
+  #
+  # The constraint only decides where a new pod may go. It does not move pods
+  # after a scale-in or a node loss leaves the fleet uneven.
+  #
+  # `matchLabelKeys: [pod-template-hash]` makes a rollout spread the new
+  # ReplicaSet against itself instead of against the old pods it is replacing,
+  # so the fleet ends a rollout evenly spread. Under `progressive` (Argo
+  # Rollouts) the pods carry `rollouts-pod-template-hash` instead; a key the
+  # pod does not have is ignored.
+  #
+  # Example (schema-checked: maxSkew, topologyKey and whenUnsatisfiable are
+  # required on every entry):
+  #   topologySpreadConstraints:
+  #     - maxSkew: 1
+  #       topologyKey: topology.kubernetes.io/zone
+  #       whenUnsatisfiable: DoNotSchedule
+  #       labelSelector:
+  #         matchLabels:
+  #           app.kubernetes.io/component: serve
+  #       matchLabelKeys:
+  #         - pod-template-hash
+  topologySpreadConstraints: []
   serviceAccountName: ""
   securityContext: {}
   containerSecurityContext: {}
+  # Must cover everything between the kubelet starting the preStop hook and the
+  # process exiting, or the pod is SIGKILLed part-way:
+  #   the preStop sleep below (`lifecycle`)
+  #   + 5s   in-flight request drain (oxy_shared::shutdown::GRACEFUL_DRAIN_DEADLINE)
+  #   + 10s  shutdown hooks, which hand this process's queue claims back
+  #          (SHUTDOWN_HOOK_TIMEOUT)
+  #   + the telemetry flush after them: up to 5s for metrics, 8s for each OTLP
+  #     exporter that is configured (traces, logs), 2s for stderr.
+  # The default 30 fits the default 5s sleep. Raise the two together: at a 15s
+  # sleep, 30 is used up when the hooks end, before any flush. With one OTLP
+  # exporter configured the bounds then add up to 45, so set 50.
   terminationGracePeriodSeconds: 30
   # preStop hook for the serve container. Unlike the worker (not behind an LB,
   # so it defaults to {}), the serve fleet is fronted by the LB, so it defaults
@@ -836,8 +887,20 @@ worker:
     periodSeconds: 5
     timeoutSeconds: 5
     failureThreshold: 3
-  # Graceful shutdown takes up to 35s (30s recovery drain + 5s health server drain).
-  # Bump if you raise OXY_WORKER_RECOVERY_INTERVAL_SECS materially.
+  # Must cover the worker's shutdown, or the pod is SIGKILLed before it has
+  # handed its queue claims back (they then wait out their visibility timeout).
+  # The bounds are constants in the app (oxygen-internal
+  # crates/composition/commands/src/worker.rs, WORST_CASE_SHUTDOWN = 45s):
+  #   30s  recovery-loop drain. Reached only when
+  #        OXY_WORKER_RECOVERY_INTERVAL_SECS is BELOW 30; at the default 30
+  #        above, the loop does no database work and stops at once.
+  #   + 5s  health server join
+  #   + 10s releasing this process's claims
+  # then the telemetry flush: up to 5s for metrics, 8s for each OTLP exporter
+  # that is configured, 2s for stderr.
+  # The default 40 fits the default interval (15s, then the flush). Below 30
+  # the shutdown can take 45s before the flush: set 60 with one OTLP exporter
+  # configured, 70 with two.
   terminationGracePeriodSeconds: 40
   # Optional preStop hook. Empty by default — the worker's own SIGTERM
   # handler flips /readyz to 503 and drives the drain.
@@ -882,6 +945,98 @@ worker:
     cpuUtilization: 0  # 0 = disabled. Set to e.g. 70 to enable.
     # Optional scale behavior block. Leave empty for the controller defaults.
     behavior: {}
+  # ── Autoscaling with KEDA, on outstanding work against capacity ─────────────
+  # Off by default, and off renders nothing. On: a keda.sh ScaledObject scales
+  # the worker Deployment from the worker's own /metrics (served on
+  # `healthPort`, the container port named `health`), read through a
+  # Prometheus-compatible query API. No exporter and no metrics adapter.
+  #
+  # Prerequisites, all of which fail loudly or silently if skipped:
+  #   1. The KEDA operator and its CRDs in the cluster (written against KEDA
+  #      2.21). Without them the ScaledObject is an unknown kind and the whole
+  #      sync fails.
+  #   2. A scrape of the worker pods' `health` port whose series carry the
+  #      `job` below and the release namespace in a `namespace` label. If the
+  #      selector matches nothing the query is empty, KEDA reports an error and
+  #      the fleet stays at its current size: it never scales, in either
+  #      direction.
+  #   3. Nothing else drains the queue without being scraped under that `job`.
+  #      The queue gauges count the whole `agentic_task_queue` table, so work
+  #      taken by an ide pod or a second worker fleet is in the numerator
+  #      while its capacity is missing from the denominator.
+  #   4. A GitOps controller must ignore the worker Deployment's
+  #      `/spec/replicas` (ArgoCD: `ignoreDifferences` plus the
+  #      `RespectIgnoreDifferences=true` sync option). The Deployment still
+  #      renders `replicas: worker.replicaCount`, as it does under `hpa`, so
+  #      without that every sync puts the count back.
+  #
+  # WHAT IT SCALES ON (oxygen-internal internal-docs/worker-fleet.md,
+  # "Deployment recipe"): one trigger, the ratio
+  #   (queued tasks + claimed tasks) / (sum of every worker's in-flight cap)
+  # of type `Value` against `threshold`. The HPA then asks for
+  # ceil(outstanding work / (OXY_WORKER_MAX_INFLIGHT x threshold)) replicas.
+  # Queued tasks alone are not a signal: when the fleet keeps up, every task is
+  # claimed, the queued gauge has no series, and a fleet in the middle of its
+  # work would be scaled to the minimum.
+  #
+  # When the queue is empty the query answers 0 and the fleet scales in. When a
+  # worker's metrics handler could not read the database, or no worker is
+  # scraped, the query answers nothing. That is reported as an error
+  # (`ignoreNullValues: "false"`), and the fleet keeps its current size instead
+  # of shrinking during a database outage.
+  #
+  # ⚠️ SCALING IN CANCELS WORK. A worker that is removed hands its claimed
+  # tasks back to the queue and another worker starts them again; nothing is
+  # handed over part-way. `behavior.scaleDown` below is what limits that.
+  #
+  # Do not enable together with `worker.hpa` (the render fails): two
+  # autoscalers on one Deployment fight.
+  keda:
+    enabled: false
+    # Floor. null = `worker.replicaCount`, so turning autoscaling on never
+    # takes the fleet below its fixed size. Must be at least 1: the metrics
+    # come from the workers themselves, so a fleet at 0 has nothing left to
+    # scale up on.
+    minReplicaCount: null
+    # Ceiling. REQUIRED when enabled, with no default, because the bound is
+    # Postgres and not the queue. Every Oxy process opens its own pool of
+    # `OXY_DATABASE_MAX_CONNECTIONS` (the app defaults to 80) plus one LISTEN
+    # connection per worker and four or five per serve pod. Count the serve
+    # fleet at its own maximum, and one surge pod for each Deployment during a
+    # rollout (the worker's `maxSurge: 1` is fixed in this chart), against the
+    # server's `max_connections`.
+    maxReplicaCount: null
+    # Seconds between KEDA's reads of the trigger.
+    pollingInterval: 30
+    # Ratio the fleet is held at. 1 means capacity equals outstanding work.
+    threshold: "1"
+    fallback:
+      # Consecutive failed reads before KEDA applies its fallback. The fallback
+      # is the current replica count (never below the floor), which is also
+      # what the HPA does before the threshold is reached.
+      failureThreshold: 3
+    prometheus:
+      # Prometheus-compatible query API (VictoriaMetrics vmsingle/vmselect
+      # serve the same one). REQUIRED when enabled; the render fails without
+      # it. Example: http://vmsingle-<name>.<ns>.svc.cluster.local:8428
+      serverAddress: ""
+      # `job` label of the scrape that collects the worker pods' /metrics (a
+      # VMPodScrape's job is `<namespace>/<name>`). Every part of the query is
+      # also pinned to the release namespace, which keeps two releases scraped
+      # by one job (dev and staging) apart.
+      job: vm/oxy-worker
+    # HPA scaling behavior, rendered verbatim. Scale-in waits 15 minutes and
+    # then removes at most a quarter of the fleet every 5 minutes, because
+    # each removed worker cancels and requeues what it was running. Keep the
+    # window at or above your p95 task duration. Scale-out is left at the HPA
+    # default; `maxReplicaCount` is its only bound.
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 900
+        policies:
+          - type: Percent
+            value: 25
+            periodSeconds: 300
   # Extra sidecar containers for the worker pod.
   extraSidecars: []
   # Extra volumes / mounts.

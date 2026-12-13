@@ -168,6 +168,7 @@ Deploys only the Oxy application workloads — the ide StatefulSet, the stateles
 | serveFleet.strategy.type | string | `"RollingUpdate"` |  |
 | serveFleet.terminationGracePeriodSeconds | int | `30` |  |
 | serveFleet.tolerations | list | `[]` |  |
+| serveFleet.topologySpreadConstraints | list | `[]` | Rendered verbatim as the serve pods' `topologySpreadConstraints`. Each entry needs `maxSkew`, `topologyKey` and `whenUnsatisfiable` (`DoNotSchedule` or `ScheduleAnyway`). See the comment in values.yaml. |
 | service.internalPort | int | `3001` |  |
 | service.name | string | `""` |  |
 | service.port | int | `80` |  |
@@ -198,6 +199,15 @@ Deploys only the Oxy application workloads — the ide StatefulSet, the stateles
 | worker.hpa.metricName | string | `"oxy_agentic_task_queue_depth"` |  |
 | worker.hpa.minReplicas | int | `2` |  |
 | worker.hpa.queueDepthThreshold | int | `100` |  |
+| worker.keda.behavior | object | scale-in: 900s window, 25% per 300s | HPA scaling behavior for the KEDA-managed HPA, rendered verbatim. |
+| worker.keda.enabled | bool | `false` | KEDA `ScaledObject` for the worker Deployment, on outstanding work against capacity. Needs the KEDA CRDs, a scrape of the worker pods, `maxReplicaCount` and `prometheus.serverAddress`. See docs/worker-fleet.md. |
+| worker.keda.fallback.failureThreshold | int | `3` | Consecutive failed reads before KEDA applies its fallback (the current replica count). |
+| worker.keda.maxReplicaCount | int | `nil` | Ceiling. Required when enabled; size it against Postgres `max_connections`. |
+| worker.keda.minReplicaCount | int | `nil` | Floor. `nil` uses `worker.replicaCount`. At least 1. |
+| worker.keda.pollingInterval | int | `30` | Seconds between KEDA's reads of the trigger. |
+| worker.keda.prometheus.job | string | `"vm/oxy-worker"` | `job` label of the scrape that collects the worker pods' `/metrics`. |
+| worker.keda.prometheus.serverAddress | string | `""` | Prometheus-compatible query API. Required when enabled. |
+| worker.keda.threshold | string | `"1"` | Ratio of outstanding work to capacity the fleet is held at. |
 | worker.image.pullPolicy | string | `""` |  |
 | worker.image.repository | string | `""` |  |
 | worker.image.tag | string | `""` |  |
