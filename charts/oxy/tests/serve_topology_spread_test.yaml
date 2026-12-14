@@ -1,0 +1,92 @@
+suite: serve fleet topology spread constraints
+templates:
+  - serve-deployment.yaml
+
+set:
+  serveFleet:
+    enabled: true
+
+tests:
+  - it: renders no topologySpreadConstraints by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: treats a nulled list as empty
+    set:
+      serveFleet:
+        topologySpreadConstraints: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: renders a required zone spread verbatim
+    set:
+      serveFleet:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: DoNotSchedule
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/component: serve
+            matchLabelKeys:
+              - pod-template-hash
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: serve
+              matchLabelKeys:
+                - pod-template-hash
+
+  - it: keeps whenUnsatisfiable configurable (ScheduleAnyway)
+    set:
+      serveFleet:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: ScheduleAnyway
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable
+          value: ScheduleAnyway
+
+  - it: keeps the default affinity next to a spread constraint
+    set:
+      serveFleet:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: DoNotSchedule
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution
+          count: 1
+      - lengthEqual:
+          path: spec.template.spec.topologySpreadConstraints
+          count: 1
+
+  - it: refuses a misspelt whenUnsatisfiable (schema)
+    set:
+      serveFleet:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: DoNotSchedul
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an entry without whenUnsatisfiable (schema)
+    set:
+      serveFleet:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+    asserts:
+      - failedTemplate: {}

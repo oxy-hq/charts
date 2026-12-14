@@ -41,7 +41,17 @@ type: application
 # goes to the serve fleet with no ideRoutes, serve pods get no
 # OXY_IDE_UPSTREAM, and the StatefulSet PDB is not rendered. At the default 1
 # every template renders byte-identical to 1.0.8.
-version: 1.0.9
+#
+# 1.0.9 → 1.0.10: two opt-in values, both empty or off by default.
+# `worker.keda` renders a KEDA ScaledObject that scales the worker Deployment
+# on outstanding work (queued + claimed tasks) against the fleet's capacity,
+# read from the workers' own /metrics through a Prometheus-compatible API.
+# `serveFleet.topologySpreadConstraints` renders the serve pods'
+# `topologySpreadConstraints`, which the chart could not render before, so a
+# zone spread can be required (`whenUnsatisfiable: DoNotSchedule`) without
+# capping the fleet at one replica per zone. With neither set, every template
+# renders byte-identical to 1.0.9 apart from this label.
+version: 1.0.10
 appVersion: "0.5.49"
 keywords:
   - oxy
